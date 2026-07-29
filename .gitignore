@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Local refs / captures (Snowflow bar frames, screen records)
+tmp/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

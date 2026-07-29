@@ -24,22 +24,54 @@ function showGate(detail: string) {
   }
 }
 
+function isAndroid(): boolean {
+  return /Android/i.test(navigator.userAgent);
+}
+
+function isInAppBrowser(): boolean {
+  const ua = navigator.userAgent || "";
+  // FB/IG/TikTok in-app browsers often lack WebGPU or break touch.
+  return (
+    /\bFBAN\b|\bFBAV\b|\bInstagram\b|\bLine\b|\bMicroMessenger\b|\bTikTok\b|\bBytedanceWebview\b/i.test(
+      ua,
+    )
+  );
+}
+
 async function main() {
-  if (!navigator.gpu) {
+  if (isInAppBrowser()) {
     showGate(
-      "navigator.gpu is missing. Use Chrome/Edge with WebGPU, or watch the portfolio video when linked.",
+      "Open in Chrome (not the in-app browser). Android 12+ with WebGPU required for Habagat.",
+    );
+    return;
+  }
+
+  if (!navigator.gpu) {
+    const extra = isAndroid()
+      ? " On Android: use Chrome 121+, update system WebView, and avoid battery saver / data saver modes that block WebGPU."
+      : "";
+    showGate(
+      `navigator.gpu is missing. Use Chrome/Edge with WebGPU, or watch the portfolio video when linked.${extra}`,
     );
     return;
   }
 
   try {
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await navigator.gpu.requestAdapter({
+      powerPreference: "high-performance",
+    });
     if (!adapter) {
-      showGate("No WebGPU adapter. GPU/driver may not support WebGPU on this device.");
+      showGate(
+        isAndroid()
+          ? "No WebGPU adapter. Needs Android 12+ Chrome on a supported GPU. Try Chrome stable, or play Inkfall instead."
+          : "No WebGPU adapter. GPU/driver may not support WebGPU on this device.",
+      );
       return;
     }
 
-    boot.textContent = "Init WebGPU engine...";
+    boot.textContent = isAndroid()
+      ? "Init WebGPU (Android)..."
+      : "Init WebGPU engine...";
     await createGame(canvas, {
       setBreath: (ratio) => {
         breathFill.style.width = `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`;

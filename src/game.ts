@@ -41,8 +41,8 @@ import {
 const STRIP_LEN = 54;
 const STRIP_W = 12;
 const RIDE_SPEED = 15;
-const MIN_STROKE_POINTS = 3;
-const MIN_STROKE_LEN = 1.1;
+const MIN_STROKE_POINTS = 2;
+const MIN_STROKE_LEN = 0.75;
 const BREATH_MAX = 100;
 const BREATH_LOCK_COST = 20;
 const BREATH_CANCEL_COST = 5;
@@ -78,22 +78,46 @@ export async function createGame(
   const feelErrors = runFeelSelfTest();
   if (feelErrors.length) console.warn("[habagat feel]", feelErrors);
 
+  const hasTouch =
+    typeof navigator !== "undefined" &&
+    (navigator.maxTouchPoints > 0 ||
+      // legacy Android Chrome
+      "ontouchstart" in window);
   const isCoarse =
-    typeof window !== "undefined" &&
-    (window.matchMedia("(pointer: coarse)").matches ||
-      window.matchMedia("(max-width: 900px)").matches);
-  const sampleDist = isCoarse ? 0.3 : 0.15;
+    hasTouch ||
+    (typeof window !== "undefined" &&
+      (window.matchMedia("(pointer: coarse)").matches ||
+        window.matchMedia("(max-width: 900px)").matches));
+  /** World units between draft samples - looser on finger so jitter doesn't spam. */
+  const sampleDist = isCoarse ? 0.22 : 0.14;
+  /**
+   * Touch aims above the contact point so the finger doesn't hide the path
+   * (standard mobile aim offset, CSS px).
+   */
+  const touchAimOffsetY = isCoarse ? 36 : 0;
   const mirrorRes = isCoarse ? 320 : 640;
   const glowSize = isCoarse ? 384 : 768;
+  // Cap DPR on phones - WebGPU + mirror is heavy; still sharp enough.
+  const maxDpr = isCoarse ? 1.75 : 2.5;
 
   const engine = new WebGPUEngine(canvas, {
-    antialias: true,
+    antialias: !isCoarse,
     adaptToDeviceRatio: true,
     powerPreference: "high-performance",
   });
   await engine.initAsync();
+  // Match backing-store size to CSS layout before any pick math.
+  const applyCanvasSize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    engine.setHardwareScalingLevel(1 / dpr);
+    engine.resize();
+  };
+  applyCanvasSize();
 
   const scene = new Scene(engine);
+  // We own all pointer input for draw-lock; never let FreeCamera steal drags.
+  scene.cameraToUseForPointers = null;
+  scene.constantlyUpdateMeshUnderPointer = false;
   // Flood night grade - brown-grey wet air, not cyan cyberpunk
   scene.clearColor = new Color4(0.02, 0.03, 0.04, 1);
   scene.fogMode = Scene.FOGMODE_EXP2;
@@ -217,6 +241,18 @@ export async function createGame(
   water.position.y = WATER_Y;
   water.position.z = STRIP_LEN * 0.5 - 2;
   water.isPickable = true;
+
+  // Flat invisible pick surface (water verts animate; this stays pick-stable).
+  const pickPlane = MeshBuilder.CreateGround(
+    "pickPlane",
+    { width: STRIP_W + 10, height: STRIP_LEN + 14, subdivisions: 1 },
+    scene,
+  );
+  pickPlane.position.y = DRAW_Y;
+  pickPlane.position.z = STRIP_LEN * 0.5 - 2;
+  pickPlane.isPickable = true;
+  pickPlane.isVisible = false;
+  pickPlane.visibility = 0;
 
   const mirror = new MirrorTexture("bahaMirror", mirrorRes, scene, true);
   mirror.mirrorPlane = new Plane(0, -1, 0, -WATER_Y);
@@ -402,6 +438,9 @@ export async function createGame(
   );
   camera.minZ = 0.1;
   camera.fov = isCoarse ? 1.1 : 0.95;
+  // Chase cam is scripted - strip default mouse/keyboard look so draw-drag works.
+  camera.inputs.clear();
+  scene.activeCamera = camera;
 
   try {
     const pipe = new DefaultRenderingPipeline("bahaPipe", true, scene, [camera]);
@@ -448,37 +487,76 @@ export async function createGame(
   setBreathHud();
   hud.setHint(
     isCoarse
-      ? "Draw wind over the baha · lift to cut a path · ride"
-      : "Draw wind over the flood · release to cut a path · ride",
+      ? "Draw wind over the baha - lift to cut a path - ride"
+      : "Draw wind over the flood - release to cut a path - ride",
   );
   hud.setStatus(
     "Habagat bender - shape monsoon wind through the baha. Reach high ground.",
   );
 
-  function toEngineXY(clientX: number, clientY: number) {
+  /**
+   * Babylon pick/createPickingRay expect CSS pixels relative to the canvas
+   * (clientX - rect.left). They apply hardwareScalingLevel internally.
+   * Do NOT scale by getRenderWidth/Height - that double-scales with
+   * adaptToDeviceRatio and makes every ray miss the flood plane.
+   */
+  function toCanvasXY(clientX: number, clientY: number, pointerType = "mouse") {
     const rect = canvas.getBoundingClientRect();
+    const w = Math.max(rect.width, 1);
+    const h = Math.max(rect.height, 1);
+    // Finger offset: aim point sits above the contact so the path stays visible.
+    const aimY =
+      clientY -
+      (pointerType === "touch" || pointerType === "pen" ? touchAimOffsetY : 0);
     return {
-      x: ((clientX - rect.left) / Math.max(rect.width, 1)) * engine.getRenderWidth(),
-      y: ((clientY - rect.top) / Math.max(rect.height, 1)) * engine.getRenderHeight(),
+      x: clientX - rect.left,
+      y: aimY - rect.top,
+      nx: (clientX - rect.left) / w,
+      ny: (aimY - rect.top) / h,
     };
   }
 
   function clampToStrip(p: Vector3): Vector3 {
-    p.x = Math.max(-STRIP_W * 0.42, Math.min(STRIP_W * 0.42, p.x));
+    // Slightly wider lateral band on phone - fat fingers need margin.
+    const xHalf = STRIP_W * (isCoarse ? 0.46 : 0.42);
+    p.x = Math.max(-xHalf, Math.min(xHalf, p.x));
     p.z = Math.max(1.0, Math.min(STRIP_LEN - 1.0, p.z));
     p.y = DRAW_Y;
     return p;
   }
 
-  function projectPointer(clientX: number, clientY: number): Vector3 | null {
-    const { x, y } = toEngineXY(clientX, clientY);
-    const hit = scene.pick(x, y, (m) => m === water, false, camera);
-    if (hit?.hit && hit.pickedPoint) return clampToStrip(hit.pickedPoint.clone());
+  /** Screen -> point on flood draw plane. Always prefers a usable strip point. */
+  function projectPointer(
+    clientX: number,
+    clientY: number,
+    pointerType = "mouse",
+  ): Vector3 | null {
+    const { x, y, nx, ny } = toCanvasXY(clientX, clientY, pointerType);
+    // Off-canvas (allow a little margin for fat-finger / offset)
+    if (x < -24 || y < -48 || nx > 1.08 || ny > 1.12) return null;
+
+    // 1) Ray x horizontal draw plane (reliable; water mesh is deformed/alpha)
     const ray = scene.createPickingRay(x, y, null, camera);
-    if (Math.abs(ray.direction.y) < 1e-5) return null;
-    const t = (DRAW_Y - ray.origin.y) / ray.direction.y;
-    if (t < 0) return null;
-    return clampToStrip(ray.origin.add(ray.direction.scale(t)));
+    const dy = ray.direction.y;
+    if (Math.abs(dy) > 1e-5) {
+      const t = (DRAW_Y - ray.origin.y) / dy;
+      if (t > 0.05) {
+        return clampToStrip(ray.origin.add(ray.direction.scale(t)));
+      }
+    }
+
+    // 2) Mesh pick on water / stable pick plane
+    const hit = scene.pick(x, y, (m) => m === water || m === pickPlane, false, camera);
+    if (hit?.hit && hit.pickedPoint) {
+      return clampToStrip(hit.pickedPoint.clone());
+    }
+
+    // 3) Screen-map fallback so a touch on the visible strip never "does nothing"
+    const cx = (nx - 0.5) * STRIP_W * 0.9;
+    const depth = 2 + (1 - Math.min(1, Math.max(0, ny))) * (STRIP_LEN * 0.55);
+    return clampToStrip(
+      new Vector3(cx + courierRoot.position.x * 0.25, DRAW_Y, courierRoot.position.z + depth),
+    );
   }
 
   function clearDraftVisuals() {
@@ -491,10 +569,14 @@ export async function createGame(
   function redrawDraft() {
     clearDraftVisuals();
     if (!draft.length) return;
-    draftDot = MeshBuilder.CreateSphere("draftDot", { diameter: 0.35 }, scene);
+    draftDot = MeshBuilder.CreateSphere(
+      "draftDot",
+      { diameter: isCoarse ? 0.72 : 0.55 },
+      scene,
+    );
     draftDot.position = draft[draft.length - 1].clone();
     const dm = new StandardMaterial("dd", scene);
-    dm.emissiveColor = new Color3(0.55, 0.95, 1);
+    dm.emissiveColor = new Color3(0.65, 1, 1);
     dm.disableLighting = true;
     draftDot.material = dm;
     glow.addIncludedOnlyMesh(draftDot);
@@ -504,7 +586,10 @@ export async function createGame(
       { points: draft.map((p) => p.clone()) },
       scene,
     );
-    draftLine.color = new Color3(0.6, 0.95, 1);
+    draftLine.color = new Color3(0.7, 1, 1);
+    // LinesMesh is thin; second tube-ish halo via thicker second line offset is overkill -
+    // bump glow so the path reads on murky water.
+    glow.addIncludedOnlyMesh(draftLine);
   }
 
   function clearChannel() {
@@ -726,20 +811,58 @@ export async function createGame(
     if (charge) {
       breath = Math.max(0, breath - BREATH_CANCEL_COST);
       setBreathHud();
-      hud.setStatus("Wind unspooled. Shape another path across the flood.");
+      hud.setStatus(
+        isCoarse
+          ? "Too short - drag farther across the flood, then lift."
+          : "Too short - drag farther across the flood, then release.",
+      );
     }
   }
 
-  function onPointerDown(clientX: number, clientY: number) {
-    if (phase === "riding" || phase === "won" || phase === "lost") return;
-    if (breath <= 0) {
-      phase = "lost";
-      hud.setStatus("Breath dry.");
+  function resetRun() {
+    phase = "aim";
+    breath = BREATH_MAX;
+    drawing = false;
+    draft.length = 0;
+    lockedPath = null;
+    clearDraftVisuals();
+    clearLockedVisuals();
+    courierRoot.position = new Vector3(0, WATER_Y - 0.35, 2.0);
+    courierRoot.rotation.set(0, 0, 0);
+    wake.emitRate = 0;
+    splash.emitRate = 40;
+    cloak.scaling.z = 1;
+    setBreathHud();
+    hud.setHint(
+      isCoarse
+        ? "Draw wind over the baha - lift to cut a path - ride"
+        : "Draw wind over the flood - release to cut a path - ride",
+    );
+    hud.setStatus("Again - shape monsoon wind through the baha. Reach high ground.");
+  }
+
+  function onPointerDown(
+    clientX: number,
+    clientY: number,
+    pointerType = "mouse",
+  ) {
+    if (phase === "riding") return;
+    if (phase === "won" || phase === "lost") {
+      resetRun();
       return;
     }
-    const p = projectPointer(clientX, clientY);
+    if (breath <= 0) {
+      phase = "lost";
+      hud.setStatus("Breath dry. Tap to try again.");
+      return;
+    }
+    const p = projectPointer(clientX, clientY, pointerType);
     if (!p) {
-      hud.setStatus("Aim at the flood water - draw the wind on the baha.");
+      hud.setStatus(
+        isCoarse
+          ? "Finger-draw on the flood water (not the sky)."
+          : "Aim at the flood water - draw the wind on the baha.",
+      );
       return;
     }
     drawing = true;
@@ -749,16 +872,22 @@ export async function createGame(
     redrawDraft();
     hud.setStatus(
       isCoarse
-        ? "Shaping monsoon wind... lift to cut a path through the flood."
+        ? "Shaping monsoon wind... lift finger to cut a path."
         : "Shaping monsoon wind... release to cut a path through the flood.",
     );
   }
 
-  function onPointerMove(clientX: number, clientY: number) {
+  function onPointerMove(
+    clientX: number,
+    clientY: number,
+    pointerType = "mouse",
+  ) {
     if (!drawing || phase !== "drawing") return;
-    const p = projectPointer(clientX, clientY);
+    const p = projectPointer(clientX, clientY, pointerType);
     if (!p) return;
-    if (Vector3.Distance(draft[draft.length - 1], p) < sampleDist) return;
+    if (draft.length && Vector3.Distance(draft[draft.length - 1], p) < sampleDist) {
+      return;
+    }
     draft.push(p);
     redrawDraft();
   }
@@ -768,39 +897,127 @@ export async function createGame(
     lockStroke();
   }
 
-  canvas.addEventListener("pointerdown", (e) => {
+  /** Browser stole the gesture (Android scroll / multitouch) - lock if long enough. */
+  function onPointerInterrupted() {
+    if (!drawing || phase !== "drawing") return;
+    if (draft.length >= MIN_STROKE_POINTS && polylineLength(draft) >= MIN_STROKE_LEN) {
+      lockStroke();
+    } else {
+      cancelStroke(false);
+      hud.setStatus(
+        isCoarse
+          ? "Gesture interrupted - one finger, drag on the flood, then lift."
+          : "Gesture interrupted - try again.",
+      );
+    }
+  }
+
+  canvas.style.cursor = isCoarse ? "default" : "crosshair";
+  canvas.style.touchAction = "none";
+  canvas.style.webkitUserSelect = "none";
+  canvas.style.userSelect = "none";
+  // @ts-expect-error non-standard but real on WebKit/Chromium mobile
+  canvas.style.webkitTouchCallout = "none";
+  canvas.tabIndex = 0;
+  canvas.setAttribute("role", "application");
+  canvas.setAttribute(
+    "aria-label",
+    "Habagat flood strip. Draw wind with one finger, lift to lock and ride.",
+  );
+
+  let activePointerId: number | null = null;
+  let activePointerType = "mouse";
+
+  const onDown = (e: PointerEvent) => {
+    // One-finger only - ignore extra touches (pinch / palm)
+    if (activePointerId !== null && e.pointerId !== activePointerId) {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
+    e.stopPropagation();
+    activePointerId = e.pointerId;
+    activePointerType = e.pointerType || (hasTouch ? "touch" : "mouse");
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
-      /* */
+      /* capture optional; window listeners cover it */
     }
-    onPointerDown(e.clientX, e.clientY);
-  });
-  canvas.addEventListener("pointermove", (e) => {
+    onPointerDown(e.clientX, e.clientY, activePointerType);
+  };
+
+  const onMove = (e: PointerEvent) => {
     if (!drawing) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
     e.preventDefault();
-    onPointerMove(e.clientX, e.clientY);
-  });
-  const endPointer = (e: PointerEvent) => {
+    const type = e.pointerType || activePointerType;
+    // Android Chrome: high-frequency samples for smooth ribbons
+    const coalesced =
+      typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+    if (coalesced.length > 0) {
+      for (const ce of coalesced) {
+        onPointerMove(ce.clientX, ce.clientY, type);
+      }
+    } else {
+      onPointerMove(e.clientX, e.clientY, type);
+    }
+  };
+
+  const onUp = (e: PointerEvent) => {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
     e.preventDefault();
     try {
       canvas.releasePointerCapture(e.pointerId);
     } catch {
       /* */
     }
+    activePointerId = null;
     onPointerUp();
   };
-  canvas.addEventListener("pointerup", endPointer);
-  canvas.addEventListener("pointercancel", (e) => {
+
+  const onCancel = (e: PointerEvent) => {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
     e.preventDefault();
-    if (drawing) cancelStroke(true);
+    activePointerId = null;
+    onPointerInterrupted();
+  };
+
+  // Pointer Events cover Android Chrome touch + desktop mouse.
+  canvas.addEventListener("pointerdown", onDown, { passive: false });
+  canvas.addEventListener("pointermove", onMove, { passive: false });
+  canvas.addEventListener("pointerup", onUp, { passive: false });
+  canvas.addEventListener("pointercancel", onCancel, { passive: false });
+  canvas.addEventListener("lostpointercapture", (e) => {
+    if (activePointerId !== null && e.pointerId === activePointerId && drawing) {
+      activePointerId = null;
+      onPointerInterrupted();
+    }
   });
-  window.addEventListener("pointerup", () => {
-    if (drawing && phase === "drawing") onPointerUp();
-  });
-  canvas.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
-  canvas.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+
+  // Capture moves/up on window if capture is lost mid-drag (common on Android).
+  window.addEventListener("pointermove", onMove, { passive: false });
+  window.addEventListener("pointerup", onUp, { passive: false });
+  window.addEventListener("pointercancel", onCancel, { passive: false });
+
+  // Kill legacy touch defaults (pull-to-refresh / double-tap zoom / scroll).
+  const blockTouch = (e: TouchEvent) => {
+    if (e.cancelable) e.preventDefault();
+  };
+  canvas.addEventListener("touchstart", blockTouch, { passive: false });
+  canvas.addEventListener("touchmove", blockTouch, { passive: false });
+  canvas.addEventListener("touchend", blockTouch, { passive: false });
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      // While in-game, block page overscroll / pull-to-refresh.
+      if (e.cancelable && (drawing || phase === "aim" || phase === "riding")) {
+        e.preventDefault();
+      }
+    },
+    { passive: false },
+  );
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("gesturestart", (e) => e.preventDefault()); // Safari pinch
 
   let tWave = 0;
   let cloakPhase = 0;
@@ -888,12 +1105,36 @@ export async function createGame(
   });
 
   engine.runRenderLoop(() => scene.render());
-  const onResize = () => engine.resize();
+
+  const onResize = () => applyCanvasSize();
   window.addEventListener("resize", onResize);
+  window.addEventListener("orientationchange", onResize);
+  // Android Chrome: URL bar show/hide changes layout without window.resize sometimes.
+  const vv = window.visualViewport;
+  vv?.addEventListener("resize", onResize);
+  vv?.addEventListener("scroll", onResize);
+
+  // Soft pause when tab backgrounded (saves battery on phone).
+  const onVis = () => {
+    if (document.hidden) engine.stopRenderLoop();
+    else engine.runRenderLoop(() => scene.render());
+  };
+  document.addEventListener("visibilitychange", onVis);
 
   return {
     dispose: () => {
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+      vv?.removeEventListener("resize", onResize);
+      vv?.removeEventListener("scroll", onResize);
+      document.removeEventListener("visibilitychange", onVis);
+      canvas.removeEventListener("pointerdown", onDown);
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
       clearLockedVisuals();
       clearDraftVisuals();
       scene.dispose();
