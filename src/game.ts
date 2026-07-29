@@ -1,12 +1,13 @@
 /**
  * HABAGAT - monsoon / baha bender strip
  * Fantasy: shape wind over flood water, lock a path through the baha, ride to high ground.
- * Art bar: PH Habagat night flood (operator refs) - not dry neon corridor.
+ * Craft bar: Snowflow (deformable surface + ride berm) mapped to monsoon flood - original IP.
+ * Art: PH Habagat flood (docs/ART_DIRECTION_BAHA.md) - overcast day/night free.
  */
 import { WebGPUEngine } from "@babylonjs/core/Engines/webgpuEngine";
 import { Scene } from "@babylonjs/core/scene";
 import { Vector3, Color3, Color4, Plane } from "@babylonjs/core/Maths/math";
-import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
+import { TargetCamera } from "@babylonjs/core/Cameras/targetCamera";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
 import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { PointLight } from "@babylonjs/core/Lights/pointLight";
@@ -30,6 +31,8 @@ import "@babylonjs/core/Engines/WebGPU/Extensions/engine.multiRender";
 import "@babylonjs/core/Rendering/boundingBoxRenderer";
 import "@babylonjs/core/Layers/effectLayerSceneComponent";
 import "@babylonjs/core/Particles/particleSystemComponent";
+// REQUIRED: registers Scene.createPickingRay / pick (without this, every draw throws)
+import "@babylonjs/core/Culling/ray";
 
 import {
   catmullRom,
@@ -51,6 +54,16 @@ const WATER_Y = 0.55;
 const DRAW_Y = WATER_Y + 0.08;
 const STREET_Y = 0;
 
+/** Snowflow-style continuous field: trench half-width (m), berm outer radius, depths. */
+const CHANNEL_HALF = 0.9;
+const BERM_OUTER = 1.85;
+const CHANNEL_DEPTH = 0.3;
+const BERM_HEIGHT = 0.34;
+/** Seconds for parted flood to heal (Snowflow trench refill). */
+const CHANNEL_HEAL_S = 11;
+/** Dense samples along locked path for field + mesh. */
+const PATH_SAMPLE_STEP = 0.38;
+
 type Phase = "aim" | "drawing" | "riding" | "won" | "lost";
 
 export type HudApi = {
@@ -71,10 +84,24 @@ function whitePixel(scene: Scene): Texture {
   );
 }
 
+export type HabagatDebugApi = {
+  getPhase: () => string;
+  getDraftLen: () => number;
+  getBreath: () => number;
+  /** Simulate a full drag in CSS canvas coords (origin top-left of canvas). */
+  simDrag: (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    steps?: number,
+  ) => { ok: boolean; phase: string; draftLen: number; status: string };
+};
+
 export async function createGame(
   canvas: HTMLCanvasElement,
   hud: HudApi,
-): Promise<{ dispose: () => void }> {
+): Promise<{ dispose: () => void; debug: HabagatDebugApi }> {
   const feelErrors = runFeelSelfTest();
   if (feelErrors.length) console.warn("[habagat feel]", feelErrors);
 
@@ -115,19 +142,21 @@ export async function createGame(
   applyCanvasSize();
 
   const scene = new Scene(engine);
-  // We own all pointer input for draw-lock; never let FreeCamera steal drags.
+  // We own all pointer input for draw-lock; camera never steals drags.
   scene.cameraToUseForPointers = null;
   scene.constantlyUpdateMeshUnderPointer = false;
-  // Flood night grade - brown-grey wet air, not cyan cyberpunk
-  scene.clearColor = new Color4(0.02, 0.03, 0.04, 1);
+  // Prevent Babylon scene from binding default canvas controls.
+  scene.detachControl();
+  // Overcast monsoon day grade - soft wet air (Snowflow soft light craft, flood mood)
+  scene.clearColor = new Color4(0.48, 0.52, 0.55, 1);
   scene.fogMode = Scene.FOGMODE_EXP2;
-  scene.fogDensity = 0.018;
-  scene.fogColor = new Color3(0.08, 0.09, 0.1);
-  scene.imageProcessingConfiguration.contrast = 1.18;
-  scene.imageProcessingConfiguration.exposure = 1.0;
+  scene.fogDensity = 0.012;
+  scene.fogColor = new Color3(0.58, 0.62, 0.64);
+  scene.imageProcessingConfiguration.contrast = 1.12;
+  scene.imageProcessingConfiguration.exposure = 1.12;
   scene.imageProcessingConfiguration.toneMappingEnabled = true;
 
-  // --- wet night sky ---
+  // --- wet overcast sky ---
   const sky = MeshBuilder.CreateSphere(
     "sky",
     { diameter: 240, segments: 20, sideOrientation: Mesh.BACKSIDE },
@@ -135,20 +164,22 @@ export async function createGame(
   );
   const skyMat = new StandardMaterial("skyMat", scene);
   skyMat.disableLighting = true;
-  skyMat.emissiveColor = new Color3(0.03, 0.035, 0.045);
+  skyMat.emissiveColor = new Color3(0.52, 0.56, 0.58);
   sky.material = skyMat;
 
-  // --- lights: sodium + LED + traffic + emergency orange (baha crews) ---
-  const hemi = new HemisphericLight("hemi", new Vector3(0.2, 1, 0.1), scene);
-  hemi.intensity = 0.2;
-  hemi.groundColor = new Color3(0.08, 0.07, 0.05);
-  hemi.diffuse = new Color3(0.55, 0.58, 0.65);
+  // --- lights: soft sky + practicals + emergency orange (baha crews) ---
+  const hemi = new HemisphericLight("hemi", new Vector3(0.15, 1, 0.08), scene);
+  hemi.intensity = 0.62;
+  hemi.groundColor = new Color3(0.22, 0.2, 0.16);
+  hemi.diffuse = new Color3(0.82, 0.86, 0.9);
 
-  const moon = new DirectionalLight("moon", new Vector3(-0.3, -1, 0.2), scene);
-  moon.intensity = 0.35;
-  moon.diffuse = new Color3(0.5, 0.55, 0.7);
+  // Soft overcast sun disk (Snowflow haze craft - not hard night key)
+  const sun = new DirectionalLight("sun", new Vector3(-0.35, -0.95, 0.25), scene);
+  sun.intensity = 0.72;
+  sun.diffuse = new Color3(0.95, 0.94, 0.9);
+  sun.specular = new Color3(0.85, 0.88, 0.9);
 
-  // Sodium street lamps along strip
+  // Sodium street lamps along strip (still read in overcast)
   for (let i = 0; i < 6; i++) {
     const z = 6 + i * 8;
     const x = i % 2 === 0 ? -STRIP_W * 0.42 : STRIP_W * 0.42;
@@ -159,58 +190,58 @@ export async function createGame(
     );
     pole.position = new Vector3(x, 2.6, z);
     const poleMat = new StandardMaterial(`poleMat_${i}`, scene);
-    poleMat.diffuseColor = new Color3(0.12, 0.12, 0.12);
+    poleMat.diffuseColor = new Color3(0.18, 0.17, 0.16);
     pole.material = poleMat;
 
     const lamp = MeshBuilder.CreateSphere(`lamp_${i}`, { diameter: 0.35 }, scene);
     lamp.position = new Vector3(x, 5.1, z);
     const lm = new StandardMaterial(`lm_${i}`, scene);
-    lm.emissiveColor = new Color3(1, 0.72, 0.35);
+    lm.emissiveColor = new Color3(0.85, 0.62, 0.32);
     lamp.material = lm;
 
     const pl = new PointLight(`street_${i}`, new Vector3(x * 0.7, 4.5, z), scene);
     pl.diffuse = new Color3(1, 0.75, 0.4);
     pl.specular = new Color3(1, 0.8, 0.5);
-    pl.intensity = 1.8;
-    pl.range = 16;
+    pl.intensity = 0.85;
+    pl.range = 14;
   }
 
   // Traffic lights (green glow like ref)
   const traffic = new PointLight("traffic", new Vector3(-2.5, 4.2, 14), scene);
   traffic.diffuse = new Color3(0.2, 1, 0.35);
-  traffic.intensity = 1.4;
+  traffic.intensity = 0.9;
   traffic.range = 12;
   const tMesh = MeshBuilder.CreateBox("tLight", { width: 0.25, height: 0.7, depth: 0.25 }, scene);
   tMesh.position = new Vector3(-3.8, 4.0, 14);
   const tMat = new StandardMaterial("tMat", scene);
-  tMat.emissiveColor = new Color3(0.15, 1, 0.3);
+  tMat.emissiveColor = new Color3(0.15, 0.85, 0.28);
   tMesh.material = tMat;
 
   // Harsh white practicals (compound / flood work lights)
   for (const [x, z, i] of [
-    [4.5, 22, 2.2],
-    [-4.2, 32, 1.8],
-    [3.8, 42, 2.0],
+    [4.5, 22, 1.4],
+    [-4.2, 32, 1.15],
+    [3.8, 42, 1.25],
   ] as const) {
     const pl = new PointLight(`white_${z}`, new Vector3(x, 3.8, z), scene);
-    pl.diffuse = new Color3(0.9, 0.95, 1);
+    pl.diffuse = new Color3(0.95, 0.96, 1);
     pl.intensity = i;
-    pl.range = 18;
+    pl.range = 16;
   }
 
-  // Emergency orange accent lights (safety / DPWH mood - not branding)
+  // Emergency orange accent lights (safety mood - not branding)
   for (const z of [10, 28, 45]) {
     const pl = new PointLight(`orange_${z}`, new Vector3(0, 2.2, z), scene);
-    pl.diffuse = new Color3(1, 0.35, 0.08);
-    pl.intensity = 0.9;
-    pl.range = 10;
+    pl.diffuse = new Color3(1, 0.38, 0.1);
+    pl.intensity = 0.75;
+    pl.range = 11;
   }
 
   const glow = new GlowLayer("glow", scene, {
     blurKernelSize: isCoarse ? 28 : 48,
     mainTextureFixedSize: glowSize,
   });
-  glow.intensity = 1.05;
+  glow.intensity = 0.72;
   glow.addIncludedOnlyMesh(tMesh);
 
   // --- submerged street (under flood) ---
@@ -260,22 +291,31 @@ export async function createGame(
   mirror.renderList = [];
 
   const waterMat = new PBRMaterial("bahaMat", scene);
-  // Murky flood water - brown-grey-green, not pool blue
-  waterMat.albedoColor = new Color3(0.12, 0.14, 0.13);
-  waterMat.metallic = 0.95;
-  waterMat.roughness = 0.08;
-  waterMat.alpha = 0.88;
+  // Murky flood water - must read as a wet field (not dry asphalt grey-on-grey)
+  waterMat.albedoColor = new Color3(0.1, 0.13, 0.12);
+  waterMat.metallic = 0.9;
+  waterMat.roughness = 0.1;
+  waterMat.alpha = 0.86;
   waterMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
   waterMat.reflectionTexture = mirror;
   waterMat.indexOfRefraction = 1.33;
-  waterMat.directIntensity = 1.2;
-  waterMat.specularIntensity = 1.6;
-  waterMat.environmentIntensity = 0.9;
+  waterMat.directIntensity = 1.45;
+  waterMat.specularIntensity = 1.8;
+  waterMat.environmentIntensity = 1.1;
   water.material = waterMat;
 
-  // Ripple / choppy water read via slight vertex noise animation
+  // Ripple + Snowflow-style continuous deformation field (trench heals over time)
   const waterPositions = water.getVerticesData("position");
   const basePositions = waterPositions ? new Float32Array(waterPositions) : null;
+  const waterOriginX = water.position.x;
+  const waterOriginZ = water.position.z;
+
+  type ChannelField = {
+    /** World XZ samples along the locked path */
+    pts: { x: number; z: number }[];
+    strength: number;
+  };
+  const channelFields: ChannelField[] = [];
 
   // Sidewalks / walls half-submerged
   const cityMeshes = buildFloodCity(scene, glow, mirror);
@@ -384,79 +424,85 @@ export async function createGame(
   courierRoot.position = new Vector3(0, WATER_Y - 0.35, 2.0);
   mirror.renderList!.push(legs, torso, head, cloak);
 
-  // wake while riding
-  const wake = new ParticleSystem("wake", isCoarse ? 220 : 450, scene);
+  // wake while riding - flood spray (murky white, not ice-blue Avatar)
+  const wake = new ParticleSystem("wake", isCoarse ? 280 : 560, scene);
   wake.particleTexture = whitePixel(scene);
   wake.emitter = courierRoot;
-  wake.minEmitBox = new Vector3(-0.2, 0.2, -0.3);
-  wake.maxEmitBox = new Vector3(0.2, 0.9, 0.1);
-  wake.color1 = new Color4(0.85, 0.95, 1, 0.55);
-  wake.color2 = new Color4(0.5, 0.7, 0.85, 0.25);
-  wake.colorDead = new Color4(0.3, 0.4, 0.5, 0);
-  wake.minSize = 0.05;
-  wake.maxSize = 0.18;
-  wake.minLifeTime = 0.2;
-  wake.maxLifeTime = 0.5;
+  wake.minEmitBox = new Vector3(-0.35, 0.15, -0.45);
+  wake.maxEmitBox = new Vector3(0.35, 0.85, 0.15);
+  wake.color1 = new Color4(0.88, 0.9, 0.88, 0.6);
+  wake.color2 = new Color4(0.55, 0.58, 0.52, 0.28);
+  wake.colorDead = new Color4(0.35, 0.38, 0.35, 0);
+  wake.minSize = 0.06;
+  wake.maxSize = 0.26;
+  wake.minLifeTime = 0.22;
+  wake.maxLifeTime = 0.6;
   wake.emitRate = 0;
-  wake.direction1 = new Vector3(-0.5, 0.5, -1);
-  wake.direction2 = new Vector3(0.5, 1.2, -0.2);
-  wake.minEmitPower = 1.5;
-  wake.maxEmitPower = 4;
+  wake.direction1 = new Vector3(-1.2, 0.6, -1.4);
+  wake.direction2 = new Vector3(1.2, 1.8, -0.2);
+  wake.minEmitPower = 2;
+  wake.maxEmitPower = 5.5;
   wake.blendMode = ParticleSystem.BLENDMODE_ADD;
-  wake.gravity = new Vector3(0, -1, 0);
+  wake.gravity = new Vector3(0, -2.5, 0);
   wake.start();
 
   // splash at feet (always subtle while in water)
-  const splash = new ParticleSystem("splash", isCoarse ? 100 : 220, scene);
+  const splash = new ParticleSystem("splash", isCoarse ? 120 : 260, scene);
   splash.particleTexture = whitePixel(scene);
   splash.emitter = courierRoot;
-  splash.minEmitBox = new Vector3(-0.25, 0.1, -0.25);
-  splash.maxEmitBox = new Vector3(0.25, 0.25, 0.25);
-  splash.color1 = new Color4(0.7, 0.75, 0.8, 0.4);
-  splash.color2 = new Color4(0.4, 0.45, 0.5, 0.2);
-  splash.colorDead = new Color4(0.2, 0.25, 0.3, 0);
-  splash.minSize = 0.04;
-  splash.maxSize = 0.14;
+  splash.minEmitBox = new Vector3(-0.3, 0.08, -0.3);
+  splash.maxEmitBox = new Vector3(0.3, 0.28, 0.3);
+  splash.color1 = new Color4(0.75, 0.78, 0.72, 0.45);
+  splash.color2 = new Color4(0.45, 0.48, 0.42, 0.22);
+  splash.colorDead = new Color4(0.25, 0.28, 0.25, 0);
+  splash.minSize = 0.05;
+  splash.maxSize = 0.16;
   splash.minLifeTime = 0.15;
-  splash.maxLifeTime = 0.4;
+  splash.maxLifeTime = 0.42;
   splash.emitRate = 40;
-  splash.direction1 = new Vector3(-1, 1.5, -1);
-  splash.direction2 = new Vector3(1, 3, 1);
-  splash.minEmitPower = 1;
-  splash.maxEmitPower = 3;
+  splash.direction1 = new Vector3(-1.2, 1.5, -1.2);
+  splash.direction2 = new Vector3(1.2, 3.2, 1.2);
+  splash.minEmitPower = 1.2;
+  splash.maxEmitPower = 3.4;
   splash.blendMode = ParticleSystem.BLENDMODE_ADD;
-  splash.gravity = new Vector3(0, -6, 0);
+  splash.gravity = new Vector3(0, -7, 0);
   splash.start();
 
   createHeavyRain(scene, isCoarse);
   createMist(scene, isCoarse);
 
-  const camera = new FreeCamera(
+  // TargetCamera only (NOT FreeCamera) - FreeCamera ships mouse-look + WASD and
+  // steals the same pointer drag we need for draw-lock-ride.
+  const camera = new TargetCamera(
     "chase",
     isCoarse ? new Vector3(0, 5.8, -6.2) : new Vector3(0, 4.8, -5.4),
     scene,
   );
   camera.minZ = 0.1;
   camera.fov = isCoarse ? 1.1 : 0.95;
-  // Chase cam is scripted - strip default mouse/keyboard look so draw-drag works.
-  camera.inputs.clear();
+  camera.inertia = 0;
+  camera.speed = 0;
+  // Never attach free-look / pan. Chase is fully scripted below.
+  // TargetCamera has no FreeCamera mouse/keyboard inputs - that was the bug.
+  camera.detachControl();
   scene.activeCamera = camera;
+  scene.cameraToUseForPointers = null;
 
   try {
     const pipe = new DefaultRenderingPipeline("bahaPipe", true, scene, [camera]);
     pipe.fxaaEnabled = !isCoarse;
     pipe.bloomEnabled = true;
-    pipe.bloomThreshold = 0.5;
-    pipe.bloomWeight = isCoarse ? 0.4 : 0.65;
+    pipe.bloomThreshold = 0.58;
+    pipe.bloomWeight = isCoarse ? 0.28 : 0.42;
     pipe.bloomKernel = isCoarse ? 32 : 56;
     pipe.bloomScale = 0.5;
     pipe.imageProcessingEnabled = true;
-    pipe.imageProcessing.contrast = 1.22;
-    pipe.imageProcessing.exposure = 0.98;
+    pipe.imageProcessing.contrast = 1.1;
+    pipe.imageProcessing.exposure = 1.08;
     pipe.imageProcessing.toneMappingEnabled = true;
     pipe.imageProcessing.vignetteEnabled = true;
-    pipe.imageProcessing.vignetteWeight = 2.4;
-    pipe.imageProcessing.vignetteColor = new Color4(0.02, 0.02, 0.03, 1);
+    pipe.imageProcessing.vignetteWeight = 1.6;
+    pipe.imageProcessing.vignetteColor = new Color4(0.12, 0.14, 0.15, 1);
     pipe.chromaticAberrationEnabled = !isCoarse;
     if (pipe.chromaticAberration) {
       pipe.chromaticAberration.aberrationAmount = 14;
@@ -477,10 +523,15 @@ export async function createGame(
   let draftLine: LinesMesh | null = null;
   let draftDot: Mesh | null = null;
   let lockedLine: LinesMesh | null = null;
+  /** Thick wind volume + berm rails (Snowflow-bar path mass). */
   let tube: Mesh | null = null;
   let tubeOuter: Mesh | null = null;
+  let bermLeft: Mesh | null = null;
+  let bermRight: Mesh | null = null;
+  let trenchRibbon: Mesh | null = null;
   let channelMeshes: Mesh[] = [];
   let ribbonFx: ParticleSystem | null = null;
+  let channelSprayFx: ParticleSystem | null = null;
   let gustFx: ParticleSystem | null = null;
 
   const setBreathHud = () => hud.setBreath(breath / BREATH_MAX);
@@ -535,20 +586,24 @@ export async function createGame(
     // Off-canvas (allow a little margin for fat-finger / offset)
     if (x < -24 || y < -48 || nx > 1.08 || ny > 1.12) return null;
 
-    // 1) Ray x horizontal draw plane (reliable; water mesh is deformed/alpha)
-    const ray = scene.createPickingRay(x, y, null, camera);
-    const dy = ray.direction.y;
-    if (Math.abs(dy) > 1e-5) {
-      const t = (DRAW_Y - ray.origin.y) / dy;
-      if (t > 0.05) {
-        return clampToStrip(ray.origin.add(ray.direction.scale(t)));
+    try {
+      // 1) Ray x horizontal draw plane (reliable; water mesh is deformed/alpha)
+      const ray = scene.createPickingRay(x, y, null, camera);
+      const dy = ray.direction.y;
+      if (Math.abs(dy) > 1e-5) {
+        const t = (DRAW_Y - ray.origin.y) / dy;
+        if (t > 0.05) {
+          return clampToStrip(ray.origin.add(ray.direction.scale(t)));
+        }
       }
-    }
 
-    // 2) Mesh pick on water / stable pick plane
-    const hit = scene.pick(x, y, (m) => m === water || m === pickPlane, false, camera);
-    if (hit?.hit && hit.pickedPoint) {
-      return clampToStrip(hit.pickedPoint.clone());
+      // 2) Mesh pick on water / stable pick plane
+      const hit = scene.pick(x, y, (m) => m === water || m === pickPlane, false, camera);
+      if (hit?.hit && hit.pickedPoint) {
+        return clampToStrip(hit.pickedPoint.clone());
+      }
+    } catch (e) {
+      console.warn("[habagat] projectPointer pick failed, using screen fallback", e);
     }
 
     // 3) Screen-map fallback so a touch on the visible strip never "does nothing"
@@ -576,7 +631,8 @@ export async function createGame(
     );
     draftDot.position = draft[draft.length - 1].clone();
     const dm = new StandardMaterial("dd", scene);
-    dm.emissiveColor = new Color3(0.65, 1, 1);
+    // Soft mist white + emergency orange tip (not ice-blue Avatar)
+    dm.emissiveColor = new Color3(0.95, 0.72, 0.35);
     dm.disableLighting = true;
     draftDot.material = dm;
     glow.addIncludedOnlyMesh(draftDot);
@@ -586,15 +642,19 @@ export async function createGame(
       { points: draft.map((p) => p.clone()) },
       scene,
     );
-    draftLine.color = new Color3(0.7, 1, 1);
-    // LinesMesh is thin; second tube-ish halo via thicker second line offset is overkill -
-    // bump glow so the path reads on murky water.
+    draftLine.color = new Color3(0.88, 0.92, 0.9);
     glow.addIncludedOnlyMesh(draftLine);
   }
 
-  function clearChannel() {
+  function clearChannelMeshes() {
     for (const m of channelMeshes) m.dispose();
     channelMeshes = [];
+    bermLeft?.dispose();
+    bermLeft = null;
+    bermRight?.dispose();
+    bermRight = null;
+    trenchRibbon?.dispose();
+    trenchRibbon = null;
   }
 
   function clearLockedVisuals() {
@@ -604,10 +664,14 @@ export async function createGame(
     tube = null;
     tubeOuter?.dispose();
     tubeOuter = null;
-    clearChannel();
+    clearChannelMeshes();
     if (ribbonFx) {
       ribbonFx.dispose();
       ribbonFx = null;
+    }
+    if (channelSprayFx) {
+      channelSprayFx.dispose();
+      channelSprayFx = null;
     }
     if (gustFx) {
       gustFx.dispose();
@@ -615,64 +679,230 @@ export async function createGame(
     }
   }
 
-  /** Wind cuts a temporary path through flood water along the ribbon. */
-  function carveBahaChannel(path: Vector3[]) {
-    clearChannel();
-    for (let i = 0; i < path.length; i++) {
-      const p = path[i];
-      // darker clearer water trench (reads as parted flood)
-      const trench = MeshBuilder.CreateDisc(
-        `trench_${i}`,
-        { radius: 0.55, tessellation: 16 },
-        scene,
-      );
-      trench.rotation.x = Math.PI / 2;
-      trench.position = new Vector3(p.x, WATER_Y + 0.02, p.z);
-      const tm = new StandardMaterial(`tm_${i}`, scene);
-      tm.diffuseColor = new Color3(0.05, 0.07, 0.08);
-      tm.specularColor = new Color3(0.9, 0.95, 1);
-      tm.specularPower = 128;
-      tm.alpha = 0.75;
-      tm.emissiveColor = new Color3(0.02, 0.06, 0.08);
-      trench.material = tm;
-      trench.isPickable = false;
-      channelMeshes.push(trench);
-
-      // spray along channel
-      if (i % 2 === 0) {
-        const spray = MeshBuilder.CreateSphere(`spray_${i}`, { diameter: 0.2 }, scene);
-        spray.position = new Vector3(p.x, WATER_Y + 0.25, p.z);
-        const sm = new StandardMaterial(`sm_${i}`, scene);
-        sm.emissiveColor = new Color3(0.7, 0.85, 1);
-        sm.alpha = 0.35;
-        sm.disableLighting = true;
-        spray.material = sm;
-        glow.addIncludedOnlyMesh(spray);
-        channelMeshes.push(spray);
+  /** Dense samples along a ride path (for field + mesh construction). */
+  function densifyPath(path: Vector3[], step = PATH_SAMPLE_STEP): Vector3[] {
+    if (path.length < 2) return path.map((p) => p.clone());
+    const out: Vector3[] = [path[0].clone()];
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1];
+      const b = path[i];
+      const seg = Vector3.Distance(a, b);
+      const n = Math.max(1, Math.ceil(seg / step));
+      for (let k = 1; k <= n; k++) {
+        out.push(Vector3.Lerp(a, b, k / n));
       }
     }
+    return out;
+  }
+
+  /**
+   * Perpendicular in XZ for berm offset. Falls back to +X if segment is degenerate.
+   */
+  function perpXZ(from: Vector3, to: Vector3): Vector3 {
+    const dx = to.x - from.x;
+    const dz = to.z - from.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-5) return new Vector3(1, 0, 0);
+    return new Vector3(-dz / len, 0, dx / len);
+  }
+
+  /**
+   * Snowflow craft: continuous water field - trench down the middle, raised berms on sides.
+   * Also builds thick mesh rails so the path has readable volume at a glance.
+   */
+  function carveBahaChannel(surfacePath: Vector3[]) {
+    clearChannelMeshes();
+    const dense = densifyPath(surfacePath, PATH_SAMPLE_STEP);
+    if (dense.length < 2) return;
+
+    channelFields.push({
+      pts: dense.map((p) => ({ x: p.x, z: p.z })),
+      strength: 1,
+    });
+
+    // Left / right berm centerlines + trench floor ribbon
+    const leftPts: Vector3[] = [];
+    const rightPts: Vector3[] = [];
+    const floorL: Vector3[] = [];
+    const floorR: Vector3[] = [];
+
+    for (let i = 0; i < dense.length; i++) {
+      const p = dense[i];
+      const prev = dense[Math.max(0, i - 1)];
+      const next = dense[Math.min(dense.length - 1, i + 1)];
+      const side = perpXZ(prev, next);
+      const bermOff = CHANNEL_HALF + 0.35;
+      const floorOff = CHANNEL_HALF * 0.92;
+      const bermY = WATER_Y + BERM_HEIGHT * 0.85;
+      const floorY = WATER_Y - CHANNEL_DEPTH * 0.35;
+
+      leftPts.push(
+        new Vector3(p.x + side.x * bermOff, bermY, p.z + side.z * bermOff),
+      );
+      rightPts.push(
+        new Vector3(p.x - side.x * bermOff, bermY, p.z - side.z * bermOff),
+      );
+      floorL.push(
+        new Vector3(p.x + side.x * floorOff, floorY, p.z + side.z * floorOff),
+      );
+      floorR.push(
+        new Vector3(p.x - side.x * floorOff, floorY, p.z - side.z * floorOff),
+      );
+    }
+
+    // Foam berm material - wet flood foam / parted water wall (volume, not neon)
+    const foamMat = new PBRMaterial("bermFoam", scene);
+    foamMat.albedoColor = new Color3(0.62, 0.64, 0.6);
+    foamMat.metallic = 0.05;
+    foamMat.roughness = 0.38;
+    foamMat.alpha = 0.92;
+    foamMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    foamMat.emissiveColor = new Color3(0.08, 0.09, 0.08);
+    foamMat.backFaceCulling = false;
+
+    const trenchMat = new PBRMaterial("trenchFloor", scene);
+    trenchMat.albedoColor = new Color3(0.08, 0.1, 0.1);
+    trenchMat.metallic = 0.7;
+    trenchMat.roughness = 0.18;
+    trenchMat.alpha = 0.82;
+    trenchMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    trenchMat.emissiveColor = new Color3(0.03, 0.04, 0.04);
+    trenchMat.backFaceCulling = false;
+
+    try {
+      bermLeft = MeshBuilder.CreateTube(
+        "bermL",
+        {
+          path: leftPts,
+          radius: isCoarse ? 0.32 : 0.38,
+          tessellation: isCoarse ? 6 : 8,
+          cap: Mesh.CAP_ALL,
+        },
+        scene,
+      );
+      bermLeft.material = foamMat;
+      bermLeft.isPickable = false;
+      mirror.renderList!.push(bermLeft);
+
+      bermRight = MeshBuilder.CreateTube(
+        "bermR",
+        {
+          path: rightPts,
+          radius: isCoarse ? 0.32 : 0.38,
+          tessellation: isCoarse ? 6 : 8,
+          cap: Mesh.CAP_ALL,
+        },
+        scene,
+      );
+      bermRight.material = foamMat;
+      bermRight.isPickable = false;
+      mirror.renderList!.push(bermRight);
+
+      // Ribbon trench floor between left/right floor edges
+      trenchRibbon = MeshBuilder.CreateRibbon(
+        "trenchRibbon",
+        {
+          pathArray: [floorL, floorR],
+          closeArray: false,
+          closePath: false,
+          sideOrientation: Mesh.DOUBLESIDE,
+        },
+        scene,
+      );
+      trenchRibbon.material = trenchMat;
+      trenchRibbon.isPickable = false;
+      mirror.renderList!.push(trenchRibbon);
+    } catch (e) {
+      console.warn("[habagat] berm mesh failed", e);
+    }
+
+    // Foam blips along berm crest (spray mass without ice shards)
+    const step = isCoarse ? 3 : 2;
+    for (let i = 0; i < dense.length; i += step) {
+      const p = dense[i];
+      const prev = dense[Math.max(0, i - 1)];
+      const next = dense[Math.min(dense.length - 1, i + 1)];
+      const side = perpXZ(prev, next);
+      for (const s of [-1, 1] as const) {
+        const blip = MeshBuilder.CreateSphere(
+          `foam_${i}_${s}`,
+          { diameter: 0.28 + (i % 3) * 0.06, segments: 6 },
+          scene,
+        );
+        blip.position = new Vector3(
+          p.x + side.x * (CHANNEL_HALF + 0.2) * s,
+          WATER_Y + BERM_HEIGHT * 0.7,
+          p.z + side.z * (CHANNEL_HALF + 0.2) * s,
+        );
+        const bm = new StandardMaterial(`foamM_${i}_${s}`, scene);
+        bm.diffuseColor = new Color3(0.75, 0.78, 0.74);
+        bm.emissiveColor = new Color3(0.12, 0.13, 0.12);
+        bm.alpha = 0.55;
+        bm.specularColor = new Color3(0.9, 0.92, 0.9);
+        blip.material = bm;
+        blip.isPickable = false;
+        channelMeshes.push(blip);
+      }
+    }
+
+    spawnChannelSpray(dense);
+  }
+
+  function spawnChannelSpray(path: Vector3[]) {
+    if (channelSprayFx) {
+      channelSprayFx.dispose();
+      channelSprayFx = null;
+    }
+    const mid = path[Math.floor(path.length / 2)] ?? path[0];
+    const ps = new ParticleSystem("channelSpray", isCoarse ? 220 : 420, scene);
+    ps.particleTexture = whitePixel(scene);
+    ps.emitter = mid.clone();
+    const minX = Math.min(...path.map((p) => p.x));
+    const maxX = Math.max(...path.map((p) => p.x));
+    const minZ = Math.min(...path.map((p) => p.z));
+    const maxZ = Math.max(...path.map((p) => p.z));
+    ps.minEmitBox = new Vector3(minX - mid.x, 0.05, minZ - mid.z);
+    ps.maxEmitBox = new Vector3(maxX - mid.x, BERM_HEIGHT + 0.2, maxZ - mid.z);
+    ps.color1 = new Color4(0.9, 0.92, 0.88, 0.55);
+    ps.color2 = new Color4(0.55, 0.58, 0.5, 0.25);
+    ps.colorDead = new Color4(0.35, 0.36, 0.32, 0);
+    // Sparse emergency orange flecks in the mist (accent, not ice)
+    ps.color1 = new Color4(0.92, 0.9, 0.85, 0.55);
+    ps.minSize = 0.05;
+    ps.maxSize = 0.2;
+    ps.minLifeTime = 0.25;
+    ps.maxLifeTime = 0.65;
+    ps.emitRate = isCoarse ? 90 : 170;
+    ps.direction1 = new Vector3(-0.6, 0.9, -0.4);
+    ps.direction2 = new Vector3(0.6, 2.2, 0.4);
+    ps.minEmitPower = 0.6;
+    ps.maxEmitPower = 2.2;
+    ps.gravity = new Vector3(0, -3.5, 0);
+    ps.blendMode = ParticleSystem.BLENDMODE_ADD;
+    ps.start();
+    channelSprayFx = ps;
   }
 
   function spawnGust(at: Vector3) {
-    const g = new ParticleSystem("gust", isCoarse ? 100 : 200, scene);
+    const g = new ParticleSystem("gust", isCoarse ? 120 : 240, scene);
     g.particleTexture = whitePixel(scene);
     g.emitter = at.clone();
-    g.minEmitBox = new Vector3(-0.3, 0, -0.3);
-    g.maxEmitBox = new Vector3(0.3, 0.5, 0.3);
-    g.color1 = new Color4(0.85, 0.95, 1, 0.9);
-    g.color2 = new Color4(0.5, 0.75, 0.9, 0.5);
-    g.colorDead = new Color4(0.2, 0.3, 0.4, 0);
-    g.minSize = 0.1;
-    g.maxSize = 0.4;
+    g.minEmitBox = new Vector3(-0.4, 0, -0.4);
+    g.maxEmitBox = new Vector3(0.4, 0.6, 0.4);
+    g.color1 = new Color4(0.95, 0.92, 0.85, 0.9);
+    g.color2 = new Color4(1, 0.55, 0.2, 0.45);
+    g.colorDead = new Color4(0.35, 0.35, 0.32, 0);
+    g.minSize = 0.12;
+    g.maxSize = 0.48;
     g.minLifeTime = 0.25;
-    g.maxLifeTime = 0.55;
+    g.maxLifeTime = 0.6;
     g.emitRate = 500;
     g.targetStopDuration = 0.3;
-    g.manualEmitCount = isCoarse ? 100 : 200;
-    g.direction1 = new Vector3(-3, 1, -3);
-    g.direction2 = new Vector3(3, 4, 3);
+    g.manualEmitCount = isCoarse ? 120 : 240;
+    g.direction1 = new Vector3(-3.5, 1, -3.5);
+    g.direction2 = new Vector3(3.5, 4.5, 3.5);
     g.minEmitPower = 4;
-    g.maxEmitPower = 10;
+    g.maxEmitPower = 11;
     g.blendMode = ParticleSystem.BLENDMODE_ADD;
     g.gravity = new Vector3(0, -2, 0);
     g.start();
@@ -687,27 +917,27 @@ export async function createGame(
 
   function spawnRibbonWind(path: Vector3[]) {
     const mid = path[Math.floor(path.length / 2)] ?? path[0];
-    const ps = new ParticleSystem("ribbonWind", isCoarse ? 280 : 550, scene);
+    const ps = new ParticleSystem("ribbonWind", isCoarse ? 300 : 600, scene);
     ps.particleTexture = whitePixel(scene);
     ps.emitter = mid.clone();
     const minX = Math.min(...path.map((p) => p.x));
     const maxX = Math.max(...path.map((p) => p.x));
     const minZ = Math.min(...path.map((p) => p.z));
     const maxZ = Math.max(...path.map((p) => p.z));
-    ps.minEmitBox = new Vector3(minX - mid.x, -0.1, minZ - mid.z);
-    ps.maxEmitBox = new Vector3(maxX - mid.x, 0.8, maxZ - mid.z);
-    ps.color1 = new Color4(0.7, 0.9, 1, 0.5);
-    ps.color2 = new Color4(0.4, 0.7, 0.9, 0.25);
-    ps.colorDead = new Color4(0.2, 0.3, 0.4, 0);
-    ps.minSize = 0.04;
-    ps.maxSize = 0.14;
+    ps.minEmitBox = new Vector3(minX - mid.x, -0.05, minZ - mid.z);
+    ps.maxEmitBox = new Vector3(maxX - mid.x, 1.0, maxZ - mid.z);
+    ps.color1 = new Color4(0.9, 0.92, 0.9, 0.45);
+    ps.color2 = new Color4(0.7, 0.55, 0.35, 0.2);
+    ps.colorDead = new Color4(0.3, 0.3, 0.28, 0);
+    ps.minSize = 0.05;
+    ps.maxSize = 0.16;
     ps.minLifeTime = 0.3;
-    ps.maxLifeTime = 0.7;
-    ps.emitRate = isCoarse ? 140 : 260;
-    ps.direction1 = new Vector3(-0.4, 0.8, -0.2);
-    ps.direction2 = new Vector3(0.4, 2, 0.4);
-    ps.minEmitPower = 0.8;
-    ps.maxEmitPower = 2.5;
+    ps.maxLifeTime = 0.75;
+    ps.emitRate = isCoarse ? 150 : 280;
+    ps.direction1 = new Vector3(-0.5, 0.7, -0.3);
+    ps.direction2 = new Vector3(0.5, 2.1, 0.4);
+    ps.minEmitPower = 0.9;
+    ps.maxEmitPower = 2.8;
     ps.blendMode = ParticleSystem.BLENDMODE_ADD;
     ps.start();
     ribbonFx = ps;
@@ -733,13 +963,12 @@ export async function createGame(
       DRAW_Y,
       courierRoot.position.z,
     );
-    // Elevated wind rail over flood + surface samples for channel
+    // Ride path sits on the raised berm / wind rail over parted flood
     lockedPath = [
       from,
       ...draft.map((p, i) => {
         const q = p.clone();
-        // rail lifts slightly off water - ride the bend, not swim
-        q.y = WATER_Y + 0.45 + Math.min(0.5, i * 0.02);
+        q.y = WATER_Y + BERM_HEIGHT + 0.22 + Math.min(0.35, i * 0.015);
         return q;
       }),
     ];
@@ -747,23 +976,28 @@ export async function createGame(
     clearDraftVisuals();
     clearLockedVisuals();
 
-    // Part the flood under the ribbon
+    // Continuous water field + thick berm volume (primary Snowflow wow)
     carveBahaChannel(
       lockedPath.map((p) => new Vector3(p.x, WATER_Y, p.z)),
     );
 
     lockedLine = MeshBuilder.CreateLines("locked", { points: lockedPath }, scene);
-    lockedLine.color = new Color3(0.55, 0.95, 1);
+    lockedLine.color = new Color3(0.9, 0.88, 0.82);
 
     try {
+      // Soft wind volume - mist tube, not ice-blue neon
       tube = MeshBuilder.CreateTube(
         "windCore",
-        { path: lockedPath, radius: 0.16, tessellation: 10 },
+        {
+          path: lockedPath,
+          radius: isCoarse ? 0.22 : 0.26,
+          tessellation: isCoarse ? 8 : 10,
+        },
         scene,
       );
       const tubeMat = new StandardMaterial("tubeMat", scene);
-      tubeMat.emissiveColor = new Color3(0.45, 0.9, 1);
-      tubeMat.alpha = 0.7;
+      tubeMat.emissiveColor = new Color3(0.78, 0.8, 0.76);
+      tubeMat.alpha = 0.38;
       tubeMat.backFaceCulling = false;
       tube.material = tubeMat;
       glow.addIncludedOnlyMesh(tube);
@@ -771,12 +1005,16 @@ export async function createGame(
 
       tubeOuter = MeshBuilder.CreateTube(
         "windHalo",
-        { path: lockedPath, radius: 0.38, tessellation: 10 },
+        {
+          path: lockedPath,
+          radius: isCoarse ? 0.48 : 0.58,
+          tessellation: isCoarse ? 8 : 10,
+        },
         scene,
       );
       const outerMat = new StandardMaterial("outerMat", scene);
-      outerMat.emissiveColor = new Color3(0.2, 0.45, 0.7);
-      outerMat.alpha = 0.2;
+      outerMat.emissiveColor = new Color3(0.55, 0.35, 0.15);
+      outerMat.alpha = 0.12;
       outerMat.backFaceCulling = false;
       tubeOuter.material = outerMat;
       glow.addIncludedOnlyMesh(tubeOuter);
@@ -788,18 +1026,18 @@ export async function createGame(
     spawnRibbonWind(lockedPath);
 
     const baseFov = camera.fov;
-    camera.fov = baseFov * 1.07;
+    camera.fov = baseFov * 1.08;
     window.setTimeout(() => {
       camera.fov = baseFov;
-    }, 140);
+    }, 160);
 
     rideDuration = Math.max(polylineLength(lockedPath), 0.5) / RIDE_SPEED;
     rideT = 0;
     phase = "riding";
     drawing = false;
-    wake.emitRate = isCoarse ? 100 : 180;
-    splash.emitRate = 120;
-    cloak.scaling.z = 1.4;
+    wake.emitRate = isCoarse ? 140 : 240;
+    splash.emitRate = 160;
+    cloak.scaling.z = 1.5;
     hud.setStatus("Bend locked - path cut through the baha. Ride it.");
   }
 
@@ -825,6 +1063,7 @@ export async function createGame(
     drawing = false;
     draft.length = 0;
     lockedPath = null;
+    channelFields.length = 0;
     clearDraftVisuals();
     clearLockedVisuals();
     courierRoot.position = new Vector3(0, WATER_Y - 0.35, 2.0);
@@ -846,35 +1085,40 @@ export async function createGame(
     clientY: number,
     pointerType = "mouse",
   ) {
-    if (phase === "riding") return;
-    if (phase === "won" || phase === "lost") {
-      resetRun();
-      return;
-    }
-    if (breath <= 0) {
-      phase = "lost";
-      hud.setStatus("Breath dry. Tap to try again.");
-      return;
-    }
-    const p = projectPointer(clientX, clientY, pointerType);
-    if (!p) {
+    try {
+      if (phase === "riding") return;
+      if (phase === "won" || phase === "lost") {
+        resetRun();
+        return;
+      }
+      if (breath <= 0) {
+        phase = "lost";
+        hud.setStatus("Breath dry. Tap to try again.");
+        return;
+      }
+      const p = projectPointer(clientX, clientY, pointerType);
+      if (!p) {
+        hud.setStatus(
+          isCoarse
+            ? "Finger-draw on the flood water (not the sky)."
+            : "Aim at the flood water - draw the wind on the baha.",
+        );
+        return;
+      }
+      drawing = true;
+      phase = "drawing";
+      draft.length = 0;
+      draft.push(p);
+      redrawDraft();
       hud.setStatus(
         isCoarse
-          ? "Finger-draw on the flood water (not the sky)."
-          : "Aim at the flood water - draw the wind on the baha.",
+          ? "Shaping monsoon wind... lift finger to cut a path."
+          : "Shaping monsoon wind... release to cut a path through the flood.",
       );
-      return;
+    } catch (e) {
+      console.error("[habagat] onPointerDown", e);
+      hud.setStatus("Input error - try drag again on the flood strip.");
     }
-    drawing = true;
-    phase = "drawing";
-    draft.length = 0;
-    draft.push(p);
-    redrawDraft();
-    hud.setStatus(
-      isCoarse
-        ? "Shaping monsoon wind... lift finger to cut a path."
-        : "Shaping monsoon wind... release to cut a path through the flood.",
-    );
   }
 
   function onPointerMove(
@@ -936,6 +1180,12 @@ export async function createGame(
     }
     e.preventDefault();
     e.stopPropagation();
+    // Keep focus on canvas so browser chrome / other widgets don't eat the gesture.
+    try {
+      canvas.focus({ preventScroll: true });
+    } catch {
+      canvas.focus();
+    }
     activePointerId = e.pointerId;
     activePointerType = e.pointerType || (hasTouch ? "touch" : "mouse");
     try {
@@ -1027,17 +1277,55 @@ export async function createGame(
     cloakPhase += dt * (phase === "riding" ? 16 : 6);
     cloak.rotation.y = Math.sin(cloakPhase) * 0.15;
 
-    // Animate flood chop
+    // Heal parted flood fields (Snowflow trench refill)
+    for (let i = channelFields.length - 1; i >= 0; i--) {
+      channelFields[i].strength -= dt / CHANNEL_HEAL_S;
+      if (channelFields[i].strength <= 0.02) channelFields.splice(i, 1);
+    }
+    // Fade berm mesh volume with newest field strength
+    const fieldStr =
+      channelFields.length > 0
+        ? channelFields[channelFields.length - 1].strength
+        : 0;
+    if (bermLeft) bermLeft.visibility = Math.min(1, fieldStr * 1.15);
+    if (bermRight) bermRight.visibility = Math.min(1, fieldStr * 1.15);
+    if (trenchRibbon) trenchRibbon.visibility = Math.min(1, fieldStr * 1.1);
+    if (tube) tube.visibility = Math.min(1, 0.3 + fieldStr * 0.7);
+    if (tubeOuter) tubeOuter.visibility = Math.min(1, fieldStr);
+    if (channelSprayFx) {
+      channelSprayFx.emitRate =
+        fieldStr > 0.08 ? (isCoarse ? 90 : 170) * fieldStr : 0;
+    }
+
+    // Flood chop + continuous channel deformation on water surface
     if (basePositions && waterPositions) {
+      const hasFields = channelFields.length > 0;
       for (let i = 0; i < basePositions.length; i += 3) {
-        const x = basePositions[i];
-        const z = basePositions[i + 2];
-        waterPositions[i + 1] =
-          basePositions[i + 1] +
-          Math.sin(x * 1.3 + tWave * 2.2) * 0.035 +
-          Math.cos(z * 1.1 + tWave * 1.7) * 0.03;
+        const lx = basePositions[i];
+        const lz = basePositions[i + 2];
+        const wx = waterOriginX + lx;
+        const wz = waterOriginZ + lz;
+        let chop =
+          Math.sin(lx * 1.3 + tWave * 2.2) * 0.032 +
+          Math.cos(lz * 1.1 + tWave * 1.7) * 0.028;
+        let deform = 0;
+        if (hasFields) {
+          let minD = 1e9;
+          for (const ch of channelFields) {
+            const d = distToPolylineXZ(wx, wz, ch.pts);
+            if (d < minD) minD = d;
+            deform += channelDeformY(d) * ch.strength;
+          }
+          // Soften chop inside the channel so the trench/berm read clean
+          if (minD < BERM_OUTER) chop *= 0.35;
+        }
+        waterPositions[i + 1] = basePositions[i + 1] + chop + deform;
       }
       water.updateVerticesData("position", waterPositions);
+      // Normals only while a channel is live, and sparsely (createNormals is heavy)
+      if (hasFields && Math.floor(tWave * 8) % (isCoarse ? 6 : 3) === 0) {
+        water.createNormals(false);
+      }
       water.refreshBoundingInfo();
     }
 
@@ -1052,14 +1340,20 @@ export async function createGame(
       const pos = catmullRom(lockedPath, u);
       courierRoot.position.x = pos.x;
       courierRoot.position.z = pos.z;
-      // ride above water on the wind rail
-      courierRoot.position.y = Math.max(WATER_Y - 0.15, pos.y - 0.55);
+      // Surf the berm / wind rail (Snowflow ride-on-raised-surface craft)
+      courierRoot.position.y = Math.max(
+        WATER_Y - 0.05,
+        pos.y - 0.48 + Math.sin(u * Math.PI * 6) * 0.04,
+      );
       const ahead = catmullRom(lockedPath, Math.min(1, u + 0.03));
       const dir = ahead.subtract(pos);
       if (dir.lengthSquared() > 1e-6) {
         courierRoot.rotation.y = Math.atan2(dir.x, dir.z);
       }
-      courierRoot.rotation.z = Math.sin(u * Math.PI) * -0.14;
+      // Lean into the bend like surfing a berm
+      const lean = Math.sin(u * Math.PI) * -0.18;
+      courierRoot.rotation.z = lean;
+      courierRoot.rotation.x = -0.08 + Math.sin(u * Math.PI * 4) * 0.04;
 
       if (u >= 1) {
         phase = "aim";
@@ -1068,8 +1362,12 @@ export async function createGame(
         splash.emitRate = 40;
         cloak.scaling.z = 1;
         courierRoot.rotation.z = 0;
+        courierRoot.rotation.x = 0;
         courierRoot.position.y = WATER_Y - 0.35;
-        window.setTimeout(() => clearLockedVisuals(), 600);
+        // Mesh juice fades; water field keeps healing (don't nuke the trench instantly)
+        window.setTimeout(() => {
+          clearLockedVisuals();
+        }, 900);
         const dGoal = Vector3.Distance(
           new Vector3(courierRoot.position.x, 0, courierRoot.position.z),
           new Vector3(goal.position.x, 0, goal.position.z),
@@ -1121,7 +1419,41 @@ export async function createGame(
   };
   document.addEventListener("visibilitychange", onVis);
 
+  const debug: HabagatDebugApi = {
+    getPhase: () => phase,
+    getDraftLen: () => draft.length,
+    getBreath: () => breath,
+    simDrag: (x0, y0, x1, y1, steps = 12) => {
+      const rect = canvas.getBoundingClientRect();
+      // Convert canvas-local CSS px -> client coords for the real handlers
+      const toClient = (cx: number, cy: number) => ({
+        clientX: rect.left + cx,
+        clientY: rect.top + cy,
+      });
+      const a = toClient(x0, y0);
+      const b = toClient(x1, y1);
+      onPointerDown(a.clientX, a.clientY, "mouse");
+      const n = Math.max(2, steps);
+      for (let i = 1; i <= n; i++) {
+        const t = i / n;
+        onPointerMove(
+          a.clientX + (b.clientX - a.clientX) * t,
+          a.clientY + (b.clientY - a.clientY) * t,
+          "mouse",
+        );
+      }
+      onPointerUp();
+      return {
+        ok: phase === "riding" || phase === "won" || phase === "aim",
+        phase,
+        draftLen: draft.length,
+        status: (document.getElementById("status")?.textContent ?? "").trim(),
+      };
+    },
+  };
+
   return {
+    debug,
     dispose: () => {
       window.removeEventListener("resize", onResize);
       window.removeEventListener("orientationchange", onResize);
@@ -1141,6 +1473,54 @@ export async function createGame(
       engine.dispose();
     },
   };
+}
+
+/** Distance from world XZ to a polyline of XZ samples. */
+function distToPolylineXZ(
+  x: number,
+  z: number,
+  pts: { x: number; z: number }[],
+): number {
+  if (pts.length === 0) return 1e9;
+  if (pts.length === 1) {
+    return Math.hypot(x - pts[0].x, z - pts[0].z);
+  }
+  let best = 1e9;
+  for (let i = 1; i < pts.length; i++) {
+    const ax = pts[i - 1].x;
+    const az = pts[i - 1].z;
+    const bx = pts[i].x;
+    const bz = pts[i].z;
+    const abx = bx - ax;
+    const abz = bz - az;
+    const apx = x - ax;
+    const apz = z - az;
+    const ab2 = abx * abx + abz * abz;
+    const t = ab2 > 1e-8 ? Math.max(0, Math.min(1, (apx * abx + apz * abz) / ab2)) : 0;
+    const cx = ax + abx * t;
+    const cz = az + abz * t;
+    const d = Math.hypot(x - cx, z - cz);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/**
+ * Snowflow trench profile: negative Y in the channel, positive ridge on berms.
+ * Distance is world XZ metres from the path spine.
+ */
+function channelDeformY(dist: number): number {
+  if (dist >= BERM_OUTER) return 0;
+  if (dist <= CHANNEL_HALF) {
+    // Smooth trench bowl
+    const t = 1 - dist / CHANNEL_HALF;
+    return -CHANNEL_DEPTH * t * t;
+  }
+  // Raised berm ridge between CHANNEL_HALF and BERM_OUTER
+  const u = (dist - CHANNEL_HALF) / (BERM_OUTER - CHANNEL_HALF);
+  // Peak near the inner berm edge
+  const ridge = Math.sin(u * Math.PI);
+  return BERM_HEIGHT * ridge * ridge;
 }
 
 function buildFloodCity(
@@ -1276,9 +1656,10 @@ function createHeavyRain(scene: Scene, mobileLite: boolean) {
   ps.emitter = new Vector3(0, 12, STRIP_LEN * 0.45);
   ps.minEmitBox = new Vector3(-STRIP_W, 0, -STRIP_LEN * 0.5);
   ps.maxEmitBox = new Vector3(STRIP_W, 0, STRIP_LEN * 0.5);
-  ps.color1 = new Color4(0.75, 0.85, 0.95, 0.45);
-  ps.color2 = new Color4(0.5, 0.6, 0.75, 0.2);
-  ps.colorDead = new Color4(0.3, 0.35, 0.4, 0);
+  // Grey monsoon sheets (overcast day read)
+  ps.color1 = new Color4(0.7, 0.74, 0.76, 0.4);
+  ps.color2 = new Color4(0.5, 0.54, 0.56, 0.18);
+  ps.colorDead = new Color4(0.35, 0.38, 0.4, 0);
   ps.minSize = 0.02;
   ps.maxSize = 0.045;
   ps.minScaleX = 0.35;
@@ -1303,9 +1684,9 @@ function createMist(scene: Scene, mobileLite: boolean) {
   ps.emitter = new Vector3(0, WATER_Y + 0.3, STRIP_LEN * 0.5);
   ps.minEmitBox = new Vector3(-STRIP_W * 0.45, 0, -STRIP_LEN * 0.4);
   ps.maxEmitBox = new Vector3(STRIP_W * 0.45, 0.6, STRIP_LEN * 0.4);
-  ps.color1 = new Color4(0.35, 0.38, 0.4, 0.1);
-  ps.color2 = new Color4(0.25, 0.28, 0.3, 0.05);
-  ps.colorDead = new Color4(0.15, 0.15, 0.18, 0);
+  ps.color1 = new Color4(0.55, 0.58, 0.58, 0.12);
+  ps.color2 = new Color4(0.4, 0.43, 0.42, 0.06);
+  ps.colorDead = new Color4(0.3, 0.32, 0.32, 0);
   ps.minSize = 1.5;
   ps.maxSize = 3.2;
   ps.minLifeTime = 2.5;

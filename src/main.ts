@@ -72,7 +72,7 @@ async function main() {
     boot.textContent = isAndroid()
       ? "Init WebGPU (Android)..."
       : "Init WebGPU engine...";
-    await createGame(canvas, {
+    const game = await createGame(canvas, {
       setBreath: (ratio) => {
         breathFill.style.width = `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`;
       },
@@ -83,6 +83,8 @@ async function main() {
         hintEl.textContent = text;
       },
     });
+    // Dev/test hook - used by automated control tests
+    (window as unknown as { __habagat?: unknown }).__habagat = game.debug;
 
     boot.classList.add("hidden");
     hud.classList.remove("hidden");

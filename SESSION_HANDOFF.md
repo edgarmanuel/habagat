@@ -2,13 +2,14 @@
 
 ## State
 
-- Date: 2026-07-30 (**session closed**)
+- Date: **2026-07-30 session CLOSED** (continue tomorrow)
 - Pin: **C + D** (WebGPU-first + video for can't-launch)
 - Audience: **hardcore** (Inkfall = broad)
 - Fantasy: **Habagat bender for baha** - wind path through flood -> high ground
-- **Time of day: free** (not night-only - operator)
+- **Time of day: free** (overcast day grade currently on)
 - Art: `docs/ART_DIRECTION_BAHA.md`
-- Fidelity bar: **Snowflow** reel (steal craft, not snow/IP) - see below
+- Fidelity bar: **Snowflow** reel (steal craft, not snow/IP)
+- Operator close verdict: **still too far from Snowflow bar** (see BUILD TO ADD)
 
 ## Run (new session root)
 
@@ -17,48 +18,125 @@ cd C:\Projects\habagat
 npm install
 npm run dev
 # Android LAN: npm run dev -- --host
+# Control regression (system Chrome + WebGPU; not headless Chromium):
+#   chrome --remote-debugging-port=9222 --user-data-dir=tmp/chrome-test-profile http://localhost:5173/
+#   node scripts/test-controls-cdp.mjs
 ```
 
-Chrome + WebGPU. Android 12+ Chrome (not in-app browsers).
+Chrome + WebGPU. Android 12+ Chrome (not in-app browsers). Hard-refresh after pull.
 
-## Exact next action (operator lock)
+## Controls (no keyboard)
 
-**Implement against the Snowflow bar** - map craft to Habagat monsoon/baha (original IP only):
+| Action | Desktop | Phone |
+|---|---|---|
+| Draw wind | Click-**drag** on flood strip | One-finger drag on flood |
+| Lock + ride | **Release** mouse | **Lift** finger |
+| After win/lose | Click to retry | Tap to retry |
 
-| Snowflow craft | Habagat target |
+No WASD / free-look. Courier does not move while drawing.
+
+---
+
+## Done this session (2026-07-30)
+
+### 1. Locked-path volume pass (Snowflow craft map -> Habagat flood)
+
+In `src/game.ts`:
+
+| Snowflow craft | Habagat implementation |
 |---|---|
-| Deformable ground / trenches that heal | Wind lock **parts flood** into temporary channel/rail that reads as volume |
-| Ride the raised berm | Courier **surfs locked wind path** over water (thick rail + spray, not thin neon lines) |
-| Soft continuous surface + light | Day/overcast flood grade + murky water material that feels like one field |
-| Chase cam + cloak silhouette | Keep elevated chase; orange cloak readable in rain |
-| Spell ribbons / juice | Wind tube + mist + emergency orange (not ice-blue Avatar read) |
+| Deformable ground / trenches that heal | Water vertex field: trench bowl + berm ridges; `CHANNEL_HEAL_S` (~11s) refill; multi-path fields stack |
+| Ride the raised berm | Ride path on berm/rail height; lean + bob; foam berm tubes + trench ribbon |
+| Soft continuous surface + light | Overcast day grade, soft sun, murky water PBR |
+| Spell juice | Mist wind tube + orange-rim halo (not Avatar ice-blue); channel spray + ride wake |
 
-Concrete order for next session:
+Constants: `CHANNEL_HALF`, `BERM_OUTER`, `CHANNEL_DEPTH`, `BERM_HEIGHT`, `CHANNEL_HEAL_S`, `PATH_SAMPLE_STEP`.
 
-1. Read this + `docs/ART_DIRECTION_BAHA.md` + inkfall `docs/LEARNINGS.md` feel laws
-2. **Locked-path volume pass** - berm-like channel + spray + ride feel (primary wow)
-3. **Day / overcast flood lighting** if path already reads
-4. Playtest desktop + Android 12+ Chrome (draw-lock-ride)
-5. Optional: D portfolio video when strip is non-apology; Vercel/domain when proud
+### 2. Controls bugfix (critical - draw was dead)
 
-### Snowflow ref (local, gitignored)
+- **Root cause:** Babylon 9 tree-shake stubs - `Scene.createPickingRay` threw  
+  `Ray needs to be imported before...` on every pointer down.
+- **Fix:** `import "@babylonjs/core/Culling/ray"` in `src/game.ts`.
+- Also: FreeCamera -> **TargetCamera** (no mouse-look/WASD steal); `detachControl`; try/catch + screen fallback in `projectPointer`.
+- Debug hook: `window.__habagat` (`getPhase`, `getDraftLen`, `getBreath`, `simDrag`) via `src/main.ts`.
+- Automated test: `scripts/test-controls-cdp.mjs` (CDP to system Chrome).  
+  **PASS:** simDrag aim->riding; real mouse drag drawing(19)->riding.
+
+### 3. Dev tooling
+
+- `playwright` devDependency (control tests only).
+- `scripts/test-controls.mjs` (headless - WebGPU often fails on bundled Chromium).
+- `scripts/test-controls-cdp.mjs` (preferred - real Chrome WebGPU).
+
+### 4. Operator feedback (close)
+
+Side-by-side: Habagat screenshot vs Snowflow frame.
+
+- **Verdict: Habagat is too far from Snowflow.**  
+  Habagat still reads as **blockout** (box character, grey flat corridor, prop kitbash).  
+  Snowflow reads as **soft continuous world surface + silhouette + atmosphere**.
+- Path volume code exists but **default frame still looks empty/dry** - flood does not own the image.
+
+---
+
+## BUILD TO ADD (tomorrow - operator lock)
+
+**Goal:** Close the visual craft gap toward Snowflow while staying Habagat baha IP (flood monsoon, not snow).
+
+### Priority order (fastest delta first)
+
+1. **Surface pass - flood as one soft field** (biggest wow gap)
+   - Water must own the frame: deeper murky color, strong wet specular, visible chop/wake, reflections.
+   - Idle surface variation (not a flat grey asphalt read).
+   - Continuous field feel like Snowflow snow - one material system.
+
+2. **Deformation always readable**
+   - On lock/ride: thick trench + raised berms must dominate midground (footprint-level readability).
+   - Not thin neon tubes / sparse dots as the primary read.
+   - Heal over time kept (Snowflow refill craft).
+
+3. **Hero silhouette**
+   - Replace capsule + orange brick with **readable rain-cloak silhouette** (hooded form, emergency orange accent).
+   - Simple mesh OK - silhouette first (Snowflow figure is simple but clear).
+
+4. **Soft light / atmosphere**
+   - Soft key + mild haze + restrained bloom.
+   - Fewer emissive props ("every window is a light" -> cull).
+   - Overcast monsoon grade, not night cyberpunk (time-of-day remains free).
+
+5. **Prop culling / polish**
+   - Fewer, better: half-sunk cars, poles, waterline stain.
+   - Cohesive world, less kitbash clutter.
+
+### Later / not this next craft pass
+
+- Gust pulse as distinct verb
+- D portfolio video / domain / Vercel when strip is non-apology
+- Archetype roster / score / PWA
+- Full Android playtest sign-off after craft pass
+
+### Do not
+
+- Copy Snowflow snow IP / ice aesthetics as product identity
+- Avatar waterbending clean-blue pool
+- Night-only requirement
+- Water down fidelity for universal browsers (C+D pin)
+
+---
+
+## Exact next action (tomorrow open)
+
+1. Read this handoff + `docs/ART_DIRECTION_BAHA.md` + Snowflow frames in `tmp/snowflow-ref/`
+2. **Implement BUILD TO ADD #1-3** (surface -> deformation read -> hero silhouette)
+3. Playtest draw-lock-ride (controls already fixed; hard-refresh after pull)
+4. Optional: re-run `node scripts/test-controls-cdp.mjs` after UI changes
+
+### Snowflow ref
 
 - Post: https://x.com/hey_madni/status/2082399524044296263
-- Cached: `tmp/snowflow-ref/snowflow.mp4` + `frame_01.jpg`...`frame_09.jpg` (re-download if missing)
+- Local (gitignored): `tmp/snowflow-ref/snowflow.mp4` + `frame_01.jpg`...`frame_09.jpg`
 
-## Done this session (2026-07-30 close)
-
-- **Input fix:** Babylon pick used render-buffer coords -> double-scaled with DPR; dead controls. Fixed to CSS canvas coords + plane project + pick-plane + fallback
-- **Android controls:** finger aim offset, one-finger only, coalesced samples, window capture backup, overscroll/pull-to-refresh block, visualViewport resize, DPR cap, in-app browser gate, larger draft UX
-- **Snowflow bar reviewed** (frames sampled) - next session implements against it
-- Camera inputs cleared (no FreeCamera steal); tap-to-retry on win/lose
-
-## Not done
-
-- Snowflow-bar path volume / water deformation / day grade
-- Gust pulse verb
-- Hero mesh / D video / domain
-- Archetype roster / score / PWA
+---
 
 ## Feel laws (carry)
 
@@ -66,3 +144,14 @@ Concrete order for next session:
 2. Multi-try breath  
 3. Snappy after lock  
 4. Headless checks in `src/feel.ts`
+
+## Repo map
+
+| Path | Role |
+|---|---|
+| `src/main.ts` | WebGPU gate + boot + `__habagat` debug |
+| `src/game.ts` | Scene, draw-lock-ride, channel field, visuals |
+| `src/feel.ts` | Spline + snappy ease + self-test |
+| `scripts/test-controls-cdp.mjs` | Control regression via system Chrome |
+| `docs/ART_DIRECTION_BAHA.md` | Flood art lock |
+| `SESSION_HANDOFF.md` | This file - session SSOT |

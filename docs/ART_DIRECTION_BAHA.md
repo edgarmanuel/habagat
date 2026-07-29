@@ -30,9 +30,16 @@ Original IP only (no Avatar names/lore). Mechanic family = gesture-commit elemen
 - Lights: practical + traffic + **emergency orange** accents (day = sky + wet bounce; night = sodium/LED)
 - Sky: wet monsoon - grey overcast day is as on-brand as night
 
+## Fidelity craft bar (Snowflow - craft only)
+
+Operator close 2026-07-30: current Habagat still **too far** from Snowflow.
+Steal: continuous soft surface, readable deformation, silhouette, soft atmosphere.
+Do **not** steal snow IP / ice palette. Build list: `docs/BUILD_BACKLOG.md` + `SESSION_HANDOFF.md`.
+
 ## Do not
 
 - Cartoon "waterbending pool" clean blue
 - Dry clean asphalt only
 - Copy real people / DPWH branding from refs
 - Require night-only for "wow"
+- Ship blockout (box hero + flat grey corridor) as the bar
