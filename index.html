@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#050a12" />
+    <title>HABAGAT - bend the monsoon</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="renderCanvas" touch-action="none"></canvas>
+
+      <div id="hud" class="hidden">
+        <div id="title">HABAGAT</div>
+        <div id="hint">Draw wind over the baha · lock path · ride to high ground</div>
+        <div id="breath-wrap">
+          <span>Breath</span>
+          <div id="breath-bar"><div id="breath-fill"></div></div>
+        </div>
+        <div id="status"></div>
+      </div>
+
+      <div id="gate" class="hidden">
+        <h1>HABAGAT</h1>
+        <p class="tag">Hardcore showpiece - WebGPU required</p>
+        <p>
+          <strong>Inkfall</strong> is the broad-audience game.
+          <strong>Habagat</strong> is for hardcore: modern Chrome + WebGPU
+          (Android 12+ / desktop). No fidelity compromise for older devices.
+        </p>
+        <p class="muted">
+          Cannot launch? Watch the portfolio clip (D path) when linked.
+        </p>
+        <p id="gate-detail" class="muted"></p>
+        <a id="video-link" class="btn hidden" href="#" target="_blank" rel="noopener"
+          >Watch video</a
+        >
+        <a class="btn secondary" href="https://inkfall.egaimanuel.tech" target="_blank" rel="noopener"
+          >Play Inkfall instead</a
+        >
+      </div>
+
+      <div id="boot">Starting WebGPU...</div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
